@@ -28,7 +28,7 @@ def read_csv(path):
         return list(csv.reader(stream))
 
 
-class SortTests(unittest.TestCase):
+class FileTestCase(unittest.TestCase):
     """Каждый тест работает в отдельном каталоге."""
 
     def setUp(self):
@@ -39,12 +39,16 @@ class SortTests(unittest.TestCase):
         self.second = self.directory / "second.txt"
         self.output = self.directory / "result.txt"
 
+
+class SortTests(FileTestCase):
+    """Проверки функции сортировки и слияния серий."""
+
     def test_signature(self):
         """Проверяет доступные имена и параметр слияния."""
         self.assertFalse(hasattr(external_sort, "my_sort"))
         self.assertIs(sort, external_sort.external_natural_merge_sort)
         parameters = inspect.signature(sort).parameters
-        self.assertEqual(list(parameters), ["src", "output", "reverse", "key", "type_data", "ways"])
+        self.assertEqual(list(parameters), ["src", "output", "reverse", "key", "type_data", "ways", "is_csv"])
         self.assertEqual(parameters["ways"].default, 8)
         self.assertEqual(parameters["ways"].kind, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
@@ -108,7 +112,7 @@ class SortTests(unittest.TestCase):
         for key in ("цена", 2, lambda row: float(row["цена"])):
             for reverse in (False, True):
                 with self.subTest(key=key, reverse=reverse):
-                    sort(paths, self.output, reverse, key, "f", ways=2)
+                    sort(paths, self.output, reverse, key, "f", ways=2, is_csv=True)
                     expected = sorted(rows, key=lambda row: float(row[1]), reverse=reverse)
                     self.assertEqual(read_csv(self.output), [header, *expected])
                     self.assertEqual([path.read_bytes() for path in paths], originals)
@@ -153,7 +157,7 @@ class SortTests(unittest.TestCase):
                 write_csv(source, rows)
                 original = source.read_bytes()
                 with self.assertRaisesRegex(ValueError, f"input.csv, запись {number}"):
-                    sort(source, key=key, type_data="f")
+                    sort(source, key=key, type_data="f", is_csv=True)
                 self.assertEqual(source.read_bytes(), original)
 
     @patch.multiple(external_sort, BLOCK_RECORDS=1)
@@ -214,11 +218,12 @@ class SortTests(unittest.TestCase):
     def test_parameters(self):
         """Проверяет недопустимые форматы, ключи и типы данных."""
         self.first.touch()
-        other = self.directory / "data.csv"
-        other.touch()
-        for sources in ([], [self.first, other]):
-            with self.assertRaises(ValueError):
-                sort(sources, self.output, key="id")
+        with self.assertRaises(ValueError):
+            sort([], self.output)
+        with self.assertRaises(ValueError):
+            sort(self.first, is_csv="false")
+        with self.assertRaises(ValueError):
+            sort(self.first, key="id", is_csv=False)
         for options in ({"reverse": 1}, {"type_data": "x"}, {"key": False}, {"key": 0.1}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 sort(self.first, **options)
@@ -272,6 +277,10 @@ class SortTests(unittest.TestCase):
                 self.assertEqual(stream.readline(), f"{number}\n")
             self.assertEqual(stream.readline(), "")
 
+
+class CliTests(FileTestCase):
+    """Проверки параметров командной строки и выбора формата."""
+
     def cli(self, *arguments):
         """Запускает утилиту из каталога с входными файлами."""
         return subprocess.run(
@@ -288,16 +297,44 @@ class SortTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"10\n2\n1\n")
         source = self.directory / "prices.csv"
         write_csv(source, [["a", "b"], ["z", "2"], ["a", "1"]])
-        result = self.cli("prices.csv", "--column", "2")
+        result = self.cli("prices.csv", "--csv", "--column", "2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(read_csv(source), [["a", "b"], ["a", "1"], ["z", "2"]])
         self.assertIn("на месте", " ".join(self.cli("--help").stdout.split()))
+
+    def test_cli_plain_text(self):
+        """Без флага даже файл .csv сортируется целиком, включая первую строку."""
+        source = self.directory / "text.csv"
+        source.write_bytes(b"z,a\nb,d\na,z\n")
+        result = self.cli("text.csv")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(source.read_bytes(), b"a,z\nb,d\nz,a\n")
+
+    def test_cli_csv_without_extension(self):
+        """Флаг --csv задаёт формат сразу для файлов с разными именами."""
+        second = self.directory / "prices"
+        header = ["name", "price"]
+        write_csv(self.first, [header, ["a,b", "10"]])
+        write_csv(second, [header, ["a\nb", "2"]])
+        result = self.cli("--csv", "first.txt", "prices", "--key", "price", "--type", "i", "-o", "result.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_csv(self.output), [header, ["a\nb", "2"], ["a,b", "10"]])
+
+    def test_cli_format_errors(self):
+        """Отклоняет несовместимые флаги до изменения источника."""
+        self.first.write_bytes(b"id\n2\n1\n")
+        for arguments, hint in ((("--csv",), "--key"), (("--key", "id"), "--csv"), (("--column", "1"), "--csv")):
+            with self.subTest(arguments=arguments):
+                result = self.cli("first.txt", *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(hint, result.stderr.splitlines()[-1])
+                self.assertEqual(self.first.read_bytes(), b"id\n2\n1\n")
 
     def test_cli_error(self):
         """Проверяет ненулевой код и сообщение в stderr при неверных аргументах."""
         self.first.write_bytes(b"1\nbad")
         for arguments in (
-            ("--key", "x", "--column", "1"), ("--ways", "1"), ("--ways", "2.5"), ("--type", "x"), ("--type", "i")
+            ("--csv", "--key", "x", "--column", "1"), ("--ways", "1"), ("--ways", "2.5"), ("--type", "x"), ("--type", "i")
         ):
             result = self.cli("first.txt", *arguments)
             self.assertNotEqual(result.returncode, 0)

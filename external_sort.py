@@ -170,18 +170,28 @@ def _check_paths(paths, destination):
     """Проверяет все пути до первой замены файла."""
     if not paths:
         raise ValueError("Укажите хотя бы один исходный файл")
-    extension = paths[0].suffix.lower()
-    if extension not in {".txt", ".csv"}:
-        raise ValueError(f"{paths[0]} — требуется файл TXT или CSV")
     if destination and destination.exists() and not destination.is_file():
         raise ValueError(f"{destination} — укажите файл для записи")
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f"Исходный файл не найден или не является файлом — {path}")
-        if path.suffix.lower() != extension:
-            raise ValueError(f"{path} — все исходные файлы должны иметь один формат")
         if destination and destination.exists() and destination.samefile(path):
             raise ValueError(f"Выходной файл {destination} совпадает с источником {path}")
+
+
+def _csv_mode(is_csv, key, path):
+    """Проверяет совместимость формата с ключом без обращения к расширению файла."""
+    if isinstance(key, bool) or not (key is None or isinstance(key, (str, int)) or callable(key)):
+        raise ValueError(f"{path} — недопустимый ключ сортировки {key!r}")
+    column_given = isinstance(key, int) or (isinstance(key, str) and key != "")
+    if is_csv is None:
+        # Старые вызовы Python задают CSV только именем или номером столбца.
+        return column_given
+    if not isinstance(is_csv, bool):
+        raise ValueError("is_csv должен быть логическим значением")
+    if column_given and not is_csv:
+        raise ValueError(f"{path} — выбор столбца доступен только для CSV")
+    return is_csv
 
 
 def external_n_way_merge_sort(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -191,9 +201,12 @@ def external_n_way_merge_sort(  # pylint: disable=too-many-arguments,too-many-po
     key: Key = None,
     type_data: str = "s",
     ways: int = DEFAULT_WAYS,
+    is_csv: bool | None = None,
 ) -> None:
     """Сортирует файлы на месте или объединяет их в файл output.
 
+    is_csv=True задаёт CSV, is_csv=False — обычный текст. Если параметр
+    пропущен, имя или номер столбца включает CSV для совместимости.
     Ключ CSV — имя столбца, номер с единицы или функция от словаря.
     Для TXT функция получает строку. Без функции тип сравнения задаёт
     type_data (i — целые числа, f — вещественные числа, s — строки).
@@ -212,11 +225,7 @@ def external_n_way_merge_sort(  # pylint: disable=too-many-arguments,too-many-po
         raise ValueError("reverse должен быть логическим значением")
     if type_data not in CONVERTERS:
         raise ValueError("type_data должен быть i, f или s")
-    if isinstance(key, bool) or not (key is None or isinstance(key, (str, int)) or callable(key)):
-        raise ValueError(f"{paths[0]} — недопустимый ключ сортировки {key!r}")
-    # Имя или номер столбца позволяет читать CSV с расширением .txt.
-    column_given = isinstance(key, int) or (isinstance(key, str) and key != "")
-    is_csv = paths[0].suffix.lower() == ".csv" or column_given
+    is_csv = _csv_mode(is_csv, key, paths[0])
     records = _Records(key, type_data, is_csv)
 
     previous_limit = None
@@ -242,6 +251,7 @@ def main() -> int:
         description="Внешняя сортировка TXT и CSV. Без -o утилита изменяет каждый входной файл на месте."
     )
     parser.add_argument("src", nargs="+", help="исходные файлы одного формата")
+    parser.add_argument("--csv", action="store_true", help="читать CSV с заголовком (по умолчанию обычный текст)")
     parser.add_argument("-o", "--output", help="общий выходной файл")
     parser.add_argument("--reverse", action="store_true", help="сортировать по невозрастанию")
     columns = parser.add_mutually_exclusive_group()
@@ -251,8 +261,12 @@ def main() -> int:
     parser.add_argument("--ways", type=int, default=DEFAULT_WAYS,
                         help="число серий для слияния (от 2, по умолчанию %(default)s)")
     args = parser.parse_args()
+    if args.csv and args.key in (None, ""):
+        parser.error("Для CSV укажите --key или --column")
+    if not args.csv and args.key is not None:
+        parser.error("Для выбора столбца добавьте --csv")
     try:
-        external_n_way_merge_sort(args.src, args.output, args.reverse, args.key, args.type, ways=args.ways)
+        external_n_way_merge_sort(args.src, args.output, args.reverse, args.key, args.type, ways=args.ways, is_csv=args.csv)
     except (OSError, ValueError, csv.Error) as error:
         print(error, file=sys.stderr)
         return 1
